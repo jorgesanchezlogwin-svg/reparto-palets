@@ -23,10 +23,11 @@ form button{padding:12px 16px;border-radius:8px;border:0;background:#2563eb;colo
 #estado.ok{background:#15803d;animation:pulso .5s ease-in-out 3}
 #estado.no{background:#dc2626;animation:temblor .4s}
 #estado.dup{background:#d97706}
-#icono{font-size:22vmin;line-height:1}
-#grande{font-size:11vmin;font-weight:900;line-height:1.05;margin-top:8px}
-#detalle{font-size:5vmin;margin-top:14px;word-break:break-all}
-#log{max-height:22vh;overflow:auto;background:#161b22;font-size:14px;padding:6px 10px}
+#icono{font-size:20vmin;line-height:1}
+#grande{font-size:10vmin;font-weight:900;line-height:1.05;margin-top:8px}
+#tienda{font-size:7vmin;font-weight:800;margin-top:12px;word-break:break-word}
+#detalle{font-size:4.5vmin;margin-top:12px;word-break:break-all}
+#log{max-height:20vh;overflow:auto;background:#161b22;font-size:14px;padding:6px 10px}
 #log div{padding:3px 0;border-bottom:1px solid #222}
 @keyframes pulso{50%{transform:scale(1.03)}}
 @keyframes temblor{25%{transform:translateX(-8px)}75%{transform:translateX(8px)}}
@@ -36,7 +37,7 @@ form button{padding:12px 16px;border-radius:8px;border:0;background:#2563eb;colo
 <header>
   <label>📄 Cargar / actualizar Excel<input type="file" id="archivo" accept=".xlsx,.xls,.csv" hidden></label>
   <button id="btnCam">📷 Cámara</button>
-  <button id="btnExp">📤 Exportar</button>
+  <button id="btnExp">📤 Exportar log</button>
   <button id="btnReset">Reiniciar</button>
   <span id="contador">0 / 0</span>
 </header>
@@ -48,34 +49,49 @@ form button{padding:12px 16px;border-radius:8px;border:0;background:#2563eb;colo
 <div id="estado" class="idle">
   <div id="icono">📦</div>
   <div id="grande"></div>
+  <div id="tienda"></div>
   <div id="detalle"></div>
 </div>
 <div id="log"></div>
 
 <script>
-const KEY = 'reparto-palets';
+const KEY = 'reparto-palets-v2';   // nueva clave: ignora el guardado de versiones anteriores
 const PREFIJOS = ['ES-08', 'ES-25', 'ES-17', 'ES-43'];   // códigos postales válidos para reparto
 const $ = id => document.getElementById(id);
-const hoy = () => new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD local
+const hoy = () => new Date().toLocaleDateString('sv-SE');  // YYYY-MM-DD local
 const norm = s => String(s ?? '').replace(/\s+/g, '').toUpperCase();
+const MARCAS = ['PEPCO', 'PEPC', 'RETAIL', 'RETAI', 'RETA', 'HYBRID', 'RON'];   // sufijos que no aportan a la tienda
+const nombreTienda = s => String(s || '').replace(/^\d+_?/, '').split('_')
+  .filter(t => t && !MARCAS.includes(t.toUpperCase())).join(' ').trim() || 'Sin tienda';
 
-let codigos = new Set();     // códigos de barras que salen a reparto hoy
-let escaneados = new Set();  // de esos, los ya escaneados en este móvil
+let codigos = new Map();     // código de barras -> consignee (tienda, tal cual en el Excel)
+let escaneados = {};         // código -> { primera: 'hh:mm:ss', veces: n }
+let log = [];                // líneas del log del día
 let ultimo = '', ultimoT = 0, resetT = null;
 
 // Restaurar el estado del día si la app se cerró y se volvió a abrir
-const guardado = JSON.parse(localStorage.getItem(KEY) || 'null');
-if (guardado && guardado.fecha === hoy()) {
-  codigos = new Set(guardado.codigos);
-  escaneados = new Set(guardado.escaneados);
+try {
+  const guardado = JSON.parse(localStorage.getItem(KEY) || 'null');
+  if (guardado && guardado.fecha === hoy()) {
+    codigos = new Map((guardado.codigos || []).filter(e => Array.isArray(e)));
+    escaneados = guardado.escaneados || {};
+    log = Array.isArray(guardado.log) ? guardado.log : [];
+  }
+} catch (_) {
+  localStorage.removeItem(KEY);   // datos corruptos: empezar de cero
 }
 
 function guardar() {
-  localStorage.setItem(KEY, JSON.stringify({ fecha: hoy(), codigos: [...codigos], escaneados: [...escaneados] }));
+  localStorage.setItem(KEY, JSON.stringify({ fecha: hoy(), codigos: [...codigos], escaneados, log }));
 }
-function contador() {
-  $('contador').textContent = `${escaneados.size} / ${codigos.size} reparto`;
+function totalEscaneados() { return Object.keys(escaneados).length; }
+function pendientesTienda(t) {
+  let n = 0;
+  for (const [c, tt] of codigos) if (tt === t && !escaneados[c]) n++;
+  return n;
 }
+function totalPendientes() { return codigos.size - totalEscaneados(); }
+function contador() { $('contador').textContent = `${totalEscaneados()} / ${codigos.size} reparto`; }
 
 // ---------- Excel ----------
 $('archivo').addEventListener('change', async e => {
@@ -85,32 +101,37 @@ $('archivo').addEventListener('change', async e => {
     const wb = XLSX.read(await f.arrayBuffer(), { type: 'array' });
     const filas = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false, defval: '' });
 
-    // Localizar la fila de cabecera con las columnas Barcode y Postal code
-    let cab = -1, cBar = -1, cPost = -1;
+    let cab = -1, cBar = -1, cPost = -1, cTie = -1;
     for (let i = 0; i < Math.min(20, filas.length); i++) {
       const h = filas[i].map(x => String(x).trim().toLowerCase());
       const b = h.findIndex(x => x.includes('barcode'));
-      if (b >= 0) { cab = i; cBar = b; cPost = h.findIndex(x => x.includes('postal')); break; }
+      if (b >= 0) {
+        cab = i; cBar = b;
+        cPost = h.findIndex(x => x.includes('postal'));
+        cTie = h.findIndex(x => x.includes('consignee'));
+        break;
+      }
     }
     if (cab < 0) { mostrar('no', 'FALTA COLUMNA', 'No encuentro la columna "Barcode" en el Excel'); return; }
     if (cPost < 0) { mostrar('no', 'FALTA COLUMNA', 'No encuentro la columna "Postal code" en el Excel'); return; }
+    if (cTie < 0) { mostrar('no', 'FALTA COLUMNA', 'No encuentro la columna "Consignee" en el Excel'); return; }
 
     const datos = filas.slice(cab + 1);
-    codigos = new Set();
+    codigos = new Map();
     for (const r of datos) {
       const cp = norm(r[cPost]);
       if (!PREFIJOS.some(p => cp.startsWith(p))) continue;   // solo ES-08, ES-25, ES-17, ES-43
       const bc = norm(r[cBar]);
-      if (bc) codigos.add(bc);
+      if (bc) codigos.set(bc, String(r[cTie] ?? '').trim());
     }
-    escaneados = new Set([...escaneados].filter(x => codigos.has(x)));  // mantiene lo ya escaneado
+    for (const c of Object.keys(escaneados)) if (!codigos.has(c)) delete escaneados[c];
     guardar();
     contador();
     mostrar('idle', 'Lista cargada', `${codigos.size} códigos de reparto (de ${datos.length} filas)`);
   } catch (err) {
     mostrar('no', 'ERROR AL LEER', err.message);
   } finally {
-    e.target.value = '';   // permite volver a cargar el mismo archivo
+    e.target.value = '';
   }
 });
 
@@ -136,30 +157,31 @@ function tonos(notas, dur, tipo, vol = 0.25) {
   });
 }
 function sonar(t) {
-  if (t === 'ok') {            // arpegio tipo premio
+  if (t === 'ok') {
     tonos([523, 659, 784, 1047, 1319, 1568], 0.08, 'triangle');
     navigator.vibrate?.([80, 40, 80, 40, 200]);
-  } else if (t === 'no') {     // zumbido de aviso
+  } else if (t === 'no') {
     tonos([220, 150], 0.3, 'sawtooth', 0.35);
     navigator.vibrate?.([400, 100, 400]);
-  } else {                     // duplicado
+  } else {
     tonos([880, 880], 0.12, 'square', 0.2);
   }
 }
 
 // ---------- Pantalla de estado ----------
 const ICONOS = { idle: '📦', ok: '✅', no: '⛔', dup: '⚠️' };
-function mostrar(tipo, titulo, detalle) {
+function mostrar(tipo, titulo, detalle, tienda = '') {
   const e = $('estado');
   e.className = '';
-  void e.offsetWidth;          // reinicia la animación
+  void e.offsetWidth;
   e.className = tipo;
   $('icono').textContent = ICONOS[tipo];
   $('grande').textContent = titulo;
+  $('tienda').textContent = tienda;
   $('detalle').textContent = detalle;
   clearTimeout(resetT);
   if (tipo !== 'idle') {
-    resetT = setTimeout(() => mostrar('idle', 'Listo para escanear', ''), tipo === 'no' ? 4000 : 2500);
+    resetT = setTimeout(() => mostrar('idle', 'Listo para escanear', ''), tipo === 'no' ? 4000 : 3000);
   }
 }
 
@@ -168,32 +190,50 @@ function procesar(raw) {
   const code = norm(raw);
   if (!code) return;
   const ahora = Date.now();
-  if (code === ultimo && ahora - ultimoT < 2500) return; // evita dobles lecturas
+  if (code === ultimo && ahora - ultimoT < 2500) return;   // evita dobles lecturas de la cámara
   ultimo = code;
   ultimoT = ahora;
 
-  let tipo, titulo;
+  const ts = new Date();
+  const fecha = ts.toLocaleDateString('sv-SE');
+  const hora = ts.toLocaleTimeString('es-ES');
+
+  let tipo, titulo, detalle = '', tienda = '', resultado, lecturaN = 1;
+
   if (!codigos.size) {
-    tipo = 'no'; titulo = 'SIN LISTA';
-  } else if (escaneados.has(code)) {
-    tipo = 'dup'; titulo = 'YA ESCANEADO';
-  } else if (codigos.has(code)) {
-    tipo = 'ok'; titulo = '¡REPARTO!';
-    escaneados.add(code);
-    guardar();
-    contador();
+    tipo = 'no'; titulo = 'SIN LISTA'; detalle = 'Carga primero el Excel de hoy'; resultado = 'SIN_LISTA';
+  } else if (!codigos.has(code)) {
+    tipo = 'no'; titulo = 'NO ES REPARTO'; detalle = code; resultado = 'NO_REPARTO';
   } else {
-    tipo = 'no'; titulo = 'NO ES REPARTO';
+    tienda = codigos.get(code);
+    const prev = escaneados[code];
+    if (prev) {
+      prev.veces++;
+      lecturaN = prev.veces;
+      tipo = 'dup'; titulo = 'YA ESCANEADO'; resultado = 'REPETIDO';
+      detalle = `${code} · leído ${prev.veces} veces · primera ${prev.primera} · pendientes en tienda: ${pendientesTienda(tienda)}`;
+    } else {
+      escaneados[code] = { primera: hora, veces: 1 };
+      tipo = 'ok'; titulo = '¡REPARTO!'; resultado = 'REPARTO';
+      detalle = `${code} · pendientes en esta tienda: ${pendientesTienda(tienda)}`;
+    }
   }
-  mostrar(tipo, titulo, code);
+
+  const tiendaTxt = tienda ? nombreTienda(tienda) : '';
+  mostrar(tipo, titulo, detalle, tiendaTxt);
   sonar(tipo);
 
+  // Log plano: fecha;hora;codigo;resultado;tienda;numero_de_lectura
+  log.push(`${fecha};${hora};${code};${resultado};"${tienda}";${lecturaN}`);
+  guardar();
+  contador();
+
   const d = document.createElement('div');
-  d.textContent = `${new Date().toLocaleTimeString('es-ES')}  ${code}  ${titulo}`;
+  d.textContent = `${hora}  ${code}  ${titulo}${tiendaTxt ? '  ·  ' + tiendaTxt : ''}`;
   $('log').prepend(d);
 }
 
-// ---------- Cámara (auto: detecta y procesa sin pulsar nada) ----------
+// ---------- Cámara (detecta y procesa sin pulsar nada) ----------
 let stream = null, detector = null, intervalo = null, ocupado = false;
 
 $('btnCam').addEventListener('click', async () => {
@@ -234,7 +274,7 @@ function parar() {
   $('btnCam').textContent = '📷 Cámara';
 }
 
-// ---------- Lector USB/Bluetooth: auto-envío al llegar la ráfaga de teclas ----------
+// ---------- Lector USB/Bluetooth: envío automático al llegar la ráfaga de teclas ----------
 const campo = $('manual');
 let ultimaTecla = 0, rafaga = 0, tmrAuto = null;
 
@@ -245,46 +285,49 @@ function enviarCampo() {
 }
 campo.addEventListener('input', () => {
   const ahora = performance.now();
-  rafaga = ahora - ultimaTecla < 60 ? rafaga + 1 : 1;   // un lector escribe muy rápido
+  rafaga = ahora - ultimaTecla < 60 ? rafaga + 1 : 1;
   ultimaTecla = ahora;
   clearTimeout(tmrAuto);
   tmrAuto = setTimeout(() => {
     if (rafaga >= 6 && campo.value.length >= 8) enviarCampo();
   }, 100);
 });
-$('formManual').addEventListener('submit', e => {   // Enter (si el lector lo envía) o botón OK
+$('formManual').addEventListener('submit', e => {
   e.preventDefault();
   desbloquearAudio();
   clearTimeout(tmrAuto);
   enviarCampo();
 });
 
+// ---------- Exportar log plano (se guarda en Descargas del móvil) ----------
+function descargarBlob(b, nombre) {
+  const url = URL.createObjectURL(b);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = nombre;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+$('btnExp').addEventListener('click', () => {
+  if (!log.length) { mostrar('no', 'SIN LECTURAS', 'Todavía no hay nada que exportar'); return; }
+  const cab = 'fecha;hora;codigo;resultado;tienda;numero_lectura';
+  const txt = '﻿' + [cab, ...log].join('\r\n');   // BOM para que Excel lea bien los acentos
+  const nombre = `log_reparto_${hoy()}.csv`;
+  descargarBlob(new Blob([txt], { type: 'text/csv;charset=utf-8' }), nombre);
+  mostrar('idle', 'Log exportado a Descargas', `${nombre} · ${log.length} lecturas`);
+});
+
 // ---------- Reinicio de escaneos del día ----------
 $('btnReset').addEventListener('click', () => {
-  if (!confirm('¿Borrar los escaneos de hoy en este móvil? La lista del Excel se mantiene.')) return;
-  escaneados = new Set();
+  if (!confirm('¿Borrar los escaneos y el log de hoy en este móvil? La lista del Excel se mantiene.')) return;
+  escaneados = {};
+  log = [];
   guardar();
   contador();
   $('log').innerHTML = '';
   mostrar('idle', 'Escaneos reiniciados', '');
-});
-
-// ---------- Exportar resultado del día (para subirlo a OneDrive) ----------
-$('btnExp').addEventListener('click', async () => {
-  if (!codigos.size) { mostrar('no', 'SIN LISTA', 'Carga primero el Excel de hoy'); return; }
-  const filas = [...codigos].map(c => ({ Barcode: c, Escaneado: escaneados.has(c) ? 'SI' : 'NO' }));
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(filas), 'Reparto');
-  const nombre = `reparto_escaneado_${hoy()}.xlsx`;
-  const bytes = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-  const file = new File([bytes], nombre, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-  try {
-    if (navigator.canShare?.({ files: [file] })) {
-      await navigator.share({ files: [file], title: 'Reparto escaneado' });   // elegir OneDrive en el menú de compartir
-    } else {
-      XLSX.writeFile(wb, nombre);                                              // escritorio: descarga directa
-    }
-  } catch (_) { /* el usuario ha cancelado el compartir */ }
 });
 
 // ---------- Arranque ----------
