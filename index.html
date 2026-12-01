@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Control de reparto</title>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0d1117;color:#fff}
+body{display:flex;flex-direction:column}
+header{padding:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#161b22}
+header label,header button{padding:10px 12px;border-radius:8px;border:0;background:#2d3748;color:#fff;font-size:15px;cursor:pointer}
+#contador{margin-left:auto;font-weight:700;font-size:15px}
+#videoWrap{display:none;background:#000;max-height:35vh;overflow:hidden}
+#videoWrap.on{display:block}
+video{width:100%;max-height:35vh;object-fit:cover}
+form{display:flex;gap:8px;padding:8px}
+form input{flex:1;padding:12px;font-size:18px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#fff}
+form button{padding:12px 16px;border-radius:8px;border:0;background:#2563eb;color:#fff;font-size:16px}
+#estado{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:20px;transition:background-color .2s}
+#estado.idle{background:#1f2937}
+#estado.ok{background:#15803d;animation:pulso .5s ease-in-out 3}
+#estado.no{background:#dc2626;animation:temblor .4s}
+#estado.dup{background:#d97706}
+#icono{font-size:22vmin;line-height:1}
+#grande{font-size:11vmin;font-weight:900;line-height:1.05;margin-top:8px}
+#detalle{font-size:5vmin;margin-top:14px;word-break:break-all}
+#log{max-height:22vh;overflow:auto;background:#161b22;font-size:14px;padding:6px 10px}
+#log div{padding:3px 0;border-bottom:1px solid #222}
+@keyframes pulso{50%{transform:scale(1.03)}}
+@keyframes temblor{25%{transform:translateX(-8px)}75%{transform:translateX(8px)}}
+</style>
+</head>
+<body>
+<header>
+  <label>📄 Cargar / actualizar Excel<input type="file" id="archivo" accept=".xlsx,.xls,.csv" hidden></label>
+  <button id="btnCam">📷 Cámara</button>
+  <button id="btnExp">📤 Exportar</button>
+  <button id="btnReset">Reiniciar</button>
+  <span id="contador">0 / 0</span>
+</header>
+<div id="videoWrap"><video id="video" playsinline muted></video></div>
+<form id="formManual">
+  <input id="manual" placeholder="Código (lector USB/Bluetooth o manual)" autocomplete="off" enterkeyhint="send">
+  <button>OK</button>
+</form>
+<div id="estado" class="idle">
+  <div id="icono">📦</div>
+  <div id="grande"></div>
+  <div id="detalle"></div>
+</div>
+<div id="log"></div>
+
+<script>
+const KEY = 'reparto-palets';
+const PREFIJOS = ['ES-08', 'ES-25', 'ES-17', 'ES-43'];   // códigos postales válidos para reparto
+const $ = id => document.getElementById(id);
+const hoy = () => new Date().toLocaleDateString('sv-SE'); // YYYY-MM-DD local
+const norm = s => String(s ?? '').replace(/\s+/g, '').toUpperCase();
+
+let codigos = new Set();     // códigos de barras que salen a reparto hoy
+let escaneados = new Set();  // de esos, los ya escaneados en este móvil
+let ultimo = '', ultimoT = 0, resetT = null;
+
+// Restaurar el estado del día si la app se cerró y se volvió a abrir
+const guardado = JSON.parse(localStorage.getItem(KEY) || 'null');
+if (guardado && guardado.fecha === hoy()) {
+  codigos = new Set(guardado.codigos);
+  escaneados = new Set(guardado.escaneados);
+}
+
+function guardar() {
+  localStorage.setItem(KEY, JSON.stringify({ fecha: hoy(), codigos: [...codigos], escaneados: [...escaneados] }));
+}
+function contador() {
+  $('contador').textContent = `${escaneados.size} / ${codigos.size} reparto`;
+}
+
+// ---------- Excel ----------
+$('archivo').addEventListener('change', async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  try {
+    const wb = XLSX.read(await f.arrayBuffer(), { type: 'array' });
+    const filas = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false, defval: '' });
+
+    // Localizar la fila de cabecera con las columnas Barcode y Postal code
+    let cab = -1, cBar = -1, cPost = -1;
+    for (let i = 0; i < Math.min(20, filas.length); i++) {
+      const h = filas[i].map(x => String(x).trim().toLowerCase());
+      const b = h.findIndex(x => x.includes('barcode'));
+      if (b >= 0) { cab = i; cBar = b; cPost = h.findIndex(x => x.includes('postal')); break; }
+    }
+    if (cab < 0) { mostrar('no', 'FALTA COLUMNA', 'No encuentro la columna "Barcode" en el Excel'); return; }
+    if (cPost < 0) { mostrar('no', 'FALTA COLUMNA', 'No encuentro la columna "Postal code" en el Excel'); return; }
+
+    const datos = filas.slice(cab + 1);
+    codigos = new Set();
+    for (const r of datos) {
+      const cp = norm(r[cPost]);
+      if (!PREFIJOS.some(p => cp.startsWith(p))) continue;   // solo ES-08, ES-25, ES-17, ES-43
+      const bc = norm(r[cBar]);
+      if (bc) codigos.add(bc);
+    }
+    escaneados = new Set([...escaneados].filter(x => codigos.has(x)));  // mantiene lo ya escaneado
+    guardar();
+    contador();
+    mostrar('idle', 'Lista cargada', `${codigos.size} códigos de reparto (de ${datos.length} filas)`);
+  } catch (err) {
+    mostrar('no', 'ERROR AL LEER', err.message);
+  } finally {
+    e.target.value = '';   // permite volver a cargar el mismo archivo
+  }
+});
+
+// ---------- Sonido y vibración ----------
+let ctx = null;
+function desbloquearAudio() {
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state === 'suspended') ctx.resume();
+}
+function tonos(notas, dur, tipo, vol = 0.25) {
+  if (!ctx) return;
+  notas.forEach((f, i) => {
+    const t = ctx.currentTime + i * dur;
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = tipo;
+    o.frequency.value = f;
+    o.connect(g).connect(ctx.destination);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+  });
+}
+function sonar(t) {
+  if (t === 'ok') {            // arpegio tipo premio
+    tonos([523, 659, 784, 1047, 1319, 1568], 0.08, 'triangle');
+    navigator.vibrate?.([80, 40, 80, 40, 200]);
+  } else if (t === 'no') {     // zumbido de aviso
+    tonos([220, 150], 0.3, 'sawtooth', 0.35);
+    navigator.vibrate?.([400, 100, 400]);
+  } else {                     // duplicado
+    tonos([880, 880], 0.12, 'square', 0.2);
+  }
+}
+
+// ---------- Pantalla de estado ----------
+const ICONOS = { idle: '📦', ok: '✅', no: '⛔', dup: '⚠️' };
+function mostrar(tipo, titulo, detalle) {
+  const e = $('estado');
+  e.className = '';
+  void e.offsetWidth;          // reinicia la animación
+  e.className = tipo;
+  $('icono').textContent = ICONOS[tipo];
+  $('grande').textContent = titulo;
+  $('detalle').textContent = detalle;
+  clearTimeout(resetT);
+  if (tipo !== 'idle') {
+    resetT = setTimeout(() => mostrar('idle', 'Listo para escanear', ''), tipo === 'no' ? 4000 : 2500);
+  }
+}
+
+// ---------- Lógica de escaneo ----------
+function procesar(raw) {
+  const code = norm(raw);
+  if (!code) return;
+  const ahora = Date.now();
+  if (code === ultimo && ahora - ultimoT < 2500) return; // evita dobles lecturas
+  ultimo = code;
+  ultimoT = ahora;
+
+  let tipo, titulo;
+  if (!codigos.size) {
+    tipo = 'no'; titulo = 'SIN LISTA';
+  } else if (escaneados.has(code)) {
+    tipo = 'dup'; titulo = 'YA ESCANEADO';
+  } else if (codigos.has(code)) {
+    tipo = 'ok'; titulo = '¡REPARTO!';
+    escaneados.add(code);
+    guardar();
+    contador();
+  } else {
+    tipo = 'no'; titulo = 'NO ES REPARTO';
+  }
+  mostrar(tipo, titulo, code);
+  sonar(tipo);
+
+  const d = document.createElement('div');
+  d.textContent = `${new Date().toLocaleTimeString('es-ES')}  ${code}  ${titulo}`;
+  $('log').prepend(d);
+}
+
+// ---------- Cámara (auto: detecta y procesa sin pulsar nada) ----------
+let stream = null, detector = null, intervalo = null, ocupado = false;
+
+$('btnCam').addEventListener('click', async () => {
+  desbloquearAudio();
+  if (stream) { parar(); return; }
+  if (!('BarcodeDetector' in window)) {
+    mostrar('dup', 'SIN LECTOR DE CÁMARA', 'Este navegador no lee con cámara. Usa un lector USB/Bluetooth o escribe el código.');
+    return;
+  }
+  try {
+    detector = new BarcodeDetector({ formats: await BarcodeDetector.getSupportedFormats() });
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+    const v = $('video');
+    v.srcObject = stream;
+    await v.play();
+    $('videoWrap').classList.add('on');
+    $('btnCam').textContent = '⏹ Parar';
+    intervalo = setInterval(async () => {
+      if (ocupado || v.readyState < 2) return;
+      ocupado = true;
+      try {
+        const r = await detector.detect(v);
+        if (r.length) procesar(r[0].rawValue);
+      } catch (_) {}
+      ocupado = false;
+    }, 150);
+  } catch (err) {
+    mostrar('no', 'ERROR DE CÁMARA', err.message);
+    parar();
+  }
+});
+
+function parar() {
+  clearInterval(intervalo);
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  $('videoWrap').classList.remove('on');
+  $('btnCam').textContent = '📷 Cámara';
+}
+
+// ---------- Lector USB/Bluetooth: auto-envío al llegar la ráfaga de teclas ----------
+const campo = $('manual');
+let ultimaTecla = 0, rafaga = 0, tmrAuto = null;
+
+function enviarCampo() {
+  const v = campo.value;
+  campo.value = '';
+  procesar(v);
+}
+campo.addEventListener('input', () => {
+  const ahora = performance.now();
+  rafaga = ahora - ultimaTecla < 60 ? rafaga + 1 : 1;   // un lector escribe muy rápido
+  ultimaTecla = ahora;
+  clearTimeout(tmrAuto);
+  tmrAuto = setTimeout(() => {
+    if (rafaga >= 6 && campo.value.length >= 8) enviarCampo();
+  }, 100);
+});
+$('formManual').addEventListener('submit', e => {   // Enter (si el lector lo envía) o botón OK
+  e.preventDefault();
+  desbloquearAudio();
+  clearTimeout(tmrAuto);
+  enviarCampo();
+});
+
+// ---------- Reinicio de escaneos del día ----------
+$('btnReset').addEventListener('click', () => {
+  if (!confirm('¿Borrar los escaneos de hoy en este móvil? La lista del Excel se mantiene.')) return;
+  escaneados = new Set();
+  guardar();
+  contador();
+  $('log').innerHTML = '';
+  mostrar('idle', 'Escaneos reiniciados', '');
+});
+
+// ---------- Exportar resultado del día (para subirlo a OneDrive) ----------
+$('btnExp').addEventListener('click', async () => {
+  if (!codigos.size) { mostrar('no', 'SIN LISTA', 'Carga primero el Excel de hoy'); return; }
+  const filas = [...codigos].map(c => ({ Barcode: c, Escaneado: escaneados.has(c) ? 'SI' : 'NO' }));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(filas), 'Reparto');
+  const nombre = `reparto_escaneado_${hoy()}.xlsx`;
+  const bytes = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+  const file = new File([bytes], nombre, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  try {
+    if (navigator.canShare?.({ files: [file] })) {
+      await navigator.share({ files: [file], title: 'Reparto escaneado' });   // elegir OneDrive en el menú de compartir
+    } else {
+      XLSX.writeFile(wb, nombre);                                              // escritorio: descarga directa
+    }
+  } catch (_) { /* el usuario ha cancelado el compartir */ }
+});
+
+// ---------- Arranque ----------
+contador();
+if (codigos.size) {
+  mostrar('idle', 'Listo para escanear', `${codigos.size} códigos de reparto cargados`);
+} else {
+  mostrar('idle', 'Carga el Excel de hoy', 'Pulsa "Cargar / actualizar Excel" arriba');
+}
+</script>
+</body>
+</html>
