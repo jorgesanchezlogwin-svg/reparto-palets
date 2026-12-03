@@ -13,26 +13,33 @@ body{display:flex;flex-direction:column}
 header{padding:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#161b22}
 header label,header button{padding:10px 12px;border-radius:8px;border:0;background:#2d3748;color:#fff;font-size:15px;cursor:pointer}
 #contador{margin-left:auto;font-weight:700;font-size:15px}
-#videoWrap{display:none;background:#000;max-height:35vh;overflow:hidden}
+#videoWrap{display:none;background:#000;overflow:hidden}
 #videoWrap.on{display:block}
-video{width:100%;max-height:35vh;object-fit:cover}
+#videoWrap video{width:100%;height:55vh;object-fit:cover;display:block}
 form{display:flex;gap:8px;padding:8px}
 form input{flex:1;padding:12px;font-size:18px;border-radius:8px;border:1px solid #30363d;background:#0d1117;color:#fff}
 form button{padding:12px 16px;border-radius:8px;border:0;background:#2563eb;color:#fff;font-size:16px}
-#estado{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:20px;transition:background-color .2s}
+#estado{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:16px;transition:background-color .2s;min-height:0}
 #estado.idle{background:#1f2937}
 #estado.ok{background:#15803d;animation:pulso .5s ease-in-out 3}
 #estado.no{background:#dc2626;animation:temblor .4s}
 #estado.dup{background:#d97706}
-#icono{font-size:20vmin;line-height:1}
-#grande{font-size:10vmin;font-weight:900;line-height:1.05;margin-top:8px}
-#tienda{font-size:7vmin;font-weight:800;margin-top:12px;word-break:break-word}
-#detalle{font-size:4.5vmin;margin-top:12px;word-break:break-all}
-#log{max-height:34vh;overflow:auto;background:#161b22;font-size:14px;padding:6px 10px}
+#estado.ign{background:#4b5563}
+#icono{font-size:16vmin;line-height:1}
+#grande{font-size:9vmin;font-weight:900;line-height:1.05;margin-top:6px}
+#tienda{font-size:6vmin;font-weight:800;margin-top:10px;word-break:break-word}
+#detalle{font-size:4vmin;margin-top:10px;word-break:break-all}
+#log{max-height:30vh;overflow:auto;background:#161b22;font-size:14px;padding:6px 10px}
 .cab{font-weight:800;padding:4px 0;border-bottom:2px solid #30363d;margin-bottom:4px}
 .grupo{padding:6px 0;border-bottom:1px solid #222}
 .tt{font-weight:700}
 .cods{font-family:ui-monospace,Consolas,monospace;font-size:13px;color:#9ca3af;word-break:break-all;margin-top:2px}
+body.cam #log{display:none}
+body.cam #estado{flex:0 0 auto;padding:10px}
+body.cam #icono{font-size:8vmin}
+body.cam #grande{font-size:7vmin}
+body.cam #tienda{font-size:4.5vmin}
+body.cam #detalle{font-size:3.5vmin}
 @keyframes pulso{50%{transform:scale(1.03)}}
 @keyframes temblor{25%{transform:translateX(-8px)}75%{transform:translateX(8px)}}
 </style>
@@ -42,12 +49,11 @@ form button{padding:12px 16px;border-radius:8px;border:0;background:#2563eb;colo
   <label>📄 Cargar / actualizar Excel<input type="file" id="archivo" accept=".xlsx,.xls,.csv" hidden></label>
   <button id="btnCam">📷 Cámara</button>
   <button id="btnExp">📤 Exportar log</button>
-  <button id="btnReset">Reiniciar</button>
   <span id="contador">0 / 0</span>
 </header>
 <div id="videoWrap"><video id="video" playsinline muted></video></div>
 <form id="formManual">
-  <input id="manual" placeholder="Código (lector USB/Bluetooth o manual)" autocomplete="off" enterkeyhint="send">
+  <input id="manual" placeholder="Código ESS… o 0034… (lector USB/Bluetooth o manual)" autocomplete="off" enterkeyhint="send">
   <button>OK</button>
 </form>
 <div id="estado" class="idle">
@@ -59,75 +65,50 @@ form button{padding:12px 16px;border-radius:8px;border:0;background:#2563eb;colo
 <div id="log"></div>
 
 <script>
-const KEY = 'reparto-palets-v2';   // nueva clave: ignora el guardado de versiones anteriores
-const PREFIJOS = ['ES-08', 'ES-25', 'ES-17', 'ES-43'];   // códigos postales válidos para reparto
+const KEY_LISTA = 'reparto-lista-v3';   // listado del día (Excel cargado)
+const KEY_LOG = 'reparto-log-v1';       // log permanente de todos los palets leídos
+const PREFIJOS = ['ES-08', 'ES-25', 'ES-17', 'ES-43'];   // códigos postales de reparto
+const PREFIJOS_PALET = ['ESS', '0034'];                  // solo se leen palets (no cajas)
+const MARCAS = ['PEPCO', 'PEPC', 'RETAIL', 'RETAI', 'RETA', 'HYBRID', 'RON'];
 const $ = id => document.getElementById(id);
-const hoy = () => new Date().toLocaleDateString('sv-SE');  // YYYY-MM-DD local
+const hoy = () => new Date().toLocaleDateString('sv-SE');
 const norm = s => String(s ?? '').replace(/\s+/g, '').toUpperCase();
-const MARCAS = ['PEPCO', 'PEPC', 'RETAIL', 'RETAI', 'RETA', 'HYBRID', 'RON'];   // sufijos que no aportan a la tienda
 const nombreTienda = s => String(s || '').replace(/^\d+_?/, '').split('_')
   .filter(t => t && !MARCAS.includes(t.toUpperCase())).join(' ').trim() || 'Sin tienda';
 
-let codigos = new Map();     // código de barras -> consignee (tienda, tal cual en el Excel)
-let escaneados = {};         // código -> { primera: 'hh:mm:ss', veces: n }
-let log = [];                // líneas del log del día
+let codigos = new Map();   // código -> tienda (listado de hoy)
+let log = [];              // { f, h, c, r, t, nh, nt }
 let ultimo = '', ultimoT = 0, resetT = null;
 
-// Restaurar el estado del día si la app se cerró y se volvió a abrir
 try {
-  const guardado = JSON.parse(localStorage.getItem(KEY) || 'null');
-  if (guardado && guardado.fecha === hoy()) {
-    codigos = new Map((guardado.codigos || []).filter(e => Array.isArray(e)));
-    escaneados = guardado.escaneados || {};
-    log = Array.isArray(guardado.log) ? guardado.log : [];
-  }
-} catch (_) {
-  localStorage.removeItem(KEY);   // datos corruptos: empezar de cero
-}
+  const l = JSON.parse(localStorage.getItem(KEY_LISTA) || 'null');
+  if (l && l.fecha === hoy()) codigos = new Map((l.codigos || []).filter(Array.isArray));
+} catch (_) { localStorage.removeItem(KEY_LISTA); }
+try {
+  const g = JSON.parse(localStorage.getItem(KEY_LOG) || '[]');
+  log = Array.isArray(g) ? g : [];
+} catch (_) { log = []; }
 
-function guardar() {
-  localStorage.setItem(KEY, JSON.stringify({ fecha: hoy(), codigos: [...codigos], escaneados, log }));
+function guardarLista() { localStorage.setItem(KEY_LISTA, JSON.stringify({ fecha: hoy(), codigos: [...codigos] })); }
+function guardarLog() { localStorage.setItem(KEY_LOG, JSON.stringify(log)); }
+
+// Códigos del listado ya leídos hoy (derivado del log)
+function escaneadosHoy() {
+  const s = new Set();
+  const f = hoy();
+  for (const e of log) if (e.f === f && (e.r === 'REPARTO' || e.r === 'REPETIDO')) s.add(e.c);
+  return s;
 }
-function totalEscaneados() { return Object.keys(escaneados).length; }
-function pendientesTienda(t) {
+function pendientesTienda(t, esc = escaneadosHoy()) {
   let n = 0;
-  for (const [c, tt] of codigos) if (tt === t && !escaneados[c]) n++;
+  for (const [c, tt] of codigos) if (tt === t && !esc.has(c)) n++;
   return n;
 }
-function totalPendientes() { return codigos.size - totalEscaneados(); }
-
-// ---------- Pendientes agrupados por tienda (lo que falta por leer) ----------
-function renderPendientes() {
-  const cont = $('log');
-  cont.textContent = '';
-  if (!codigos.size) { cont.textContent = 'Carga el Excel para ver los pendientes'; return; }
-  const grupos = new Map();
-  for (const [c, t] of codigos) {
-    if (escaneados[c]) continue;
-    if (!grupos.has(t)) grupos.set(t, []);
-    grupos.get(t).push(c);
-  }
-  if (!grupos.size) { cont.textContent = '✅ Todo escaneado'; return; }
-  const cab = document.createElement('div');
-  cab.className = 'cab';
-  cab.textContent = `Pendientes: ${totalPendientes()} en ${grupos.size} tiendas`;
-  cont.append(cab);
-  [...grupos.entries()]
-    .sort((a, b) => nombreTienda(a[0]).localeCompare(nombreTienda(b[0]), 'es'))
-    .forEach(([t, cods]) => {
-      const g = document.createElement('div');
-      g.className = 'grupo';
-      const tt = document.createElement('div');
-      tt.className = 'tt';
-      tt.textContent = `${nombreTienda(t)} · ${cods.length}`;
-      const cs = document.createElement('div');
-      cs.className = 'cods';
-      cs.textContent = cods.join('  ');
-      g.append(tt, cs);
-      cont.append(g);
-    });
+function contador() {
+  const esc = escaneadosHoy();
+  const hechos = [...codigos.keys()].filter(c => esc.has(c)).length;
+  $('contador').textContent = `${hechos} / ${codigos.size} reparto`;
 }
-function contador() { $('contador').textContent = `${totalEscaneados()} / ${codigos.size} reparto`; }
 
 // ---------- Excel ----------
 $('archivo').addEventListener('change', async e => {
@@ -156,12 +137,11 @@ $('archivo').addEventListener('change', async e => {
     codigos = new Map();
     for (const r of datos) {
       const cp = norm(r[cPost]);
-      if (!PREFIJOS.some(p => cp.startsWith(p))) continue;   // solo ES-08, ES-25, ES-17, ES-43
+      if (!PREFIJOS.some(p => cp.startsWith(p))) continue;
       const bc = norm(r[cBar]);
       if (bc) codigos.set(bc, String(r[cTie] ?? '').trim());
     }
-    for (const c of Object.keys(escaneados)) if (!codigos.has(c)) delete escaneados[c];
-    guardar();
+    guardarLista();
     contador();
     renderPendientes();
     mostrar('idle', 'Lista cargada', `${codigos.size} códigos de reparto (de ${datos.length} filas)`);
@@ -194,6 +174,7 @@ function tonos(notas, dur, tipo, vol = 0.25) {
   });
 }
 function sonar(t) {
+  if (t === 'ign') return;                       // código ignorado: silencio
   if (t === 'ok') {
     tonos([523, 659, 784, 1047, 1319, 1568], 0.08, 'triangle');
     navigator.vibrate?.([80, 40, 80, 40, 200]);
@@ -206,7 +187,7 @@ function sonar(t) {
 }
 
 // ---------- Pantalla de estado ----------
-const ICONOS = { idle: '📦', ok: '✅', no: '⛔', dup: '⚠️' };
+const ICONOS = { idle: '📦', ok: '✅', no: '⛔', dup: '⚠️', ign: '🚫' };
 function mostrar(tipo, titulo, detalle, tienda = '') {
   const e = $('estado');
   e.className = '';
@@ -227,48 +208,87 @@ function procesar(raw) {
   const code = norm(raw);
   if (!code) return;
   const ahora = Date.now();
-  if (code === ultimo && ahora - ultimoT < 2500) return;   // evita dobles lecturas de la cámara
+  if (code === ultimo && ahora - ultimoT < 2500) return;
   ultimo = code;
   ultimoT = ahora;
 
-  const ts = new Date();
-  const fecha = ts.toLocaleDateString('sv-SE');
-  const hora = ts.toLocaleTimeString('es-ES');
-
-  let tipo, titulo, detalle = '', tienda = '', resultado, lecturaN = 1;
-
-  if (!codigos.size) {
-    tipo = 'no'; titulo = 'SIN LISTA'; detalle = 'Carga primero el Excel de hoy'; resultado = 'SIN_LISTA';
-  } else if (!codigos.has(code)) {
-    tipo = 'no'; titulo = 'NO ES REPARTO'; detalle = code; resultado = 'NO_REPARTO';
-  } else {
-    tienda = codigos.get(code);
-    const prev = escaneados[code];
-    if (prev) {
-      prev.veces++;
-      lecturaN = prev.veces;
-      tipo = 'dup'; titulo = 'YA ESCANEADO'; resultado = 'REPETIDO';
-      detalle = `${code} · leído ${prev.veces} veces · primera ${prev.primera} · pendientes en tienda: ${pendientesTienda(tienda)}`;
-    } else {
-      escaneados[code] = { primera: hora, veces: 1 };
-      tipo = 'ok'; titulo = '¡REPARTO!'; resultado = 'REPARTO';
-      detalle = `${code} · pendientes en esta tienda: ${pendientesTienda(tienda)}`;
-    }
+  if (!PREFIJOS_PALET.some(p => code.startsWith(p))) {
+    mostrar('ign', 'NO ES PALET', `${code} · se ignora (solo se leen códigos que empiezan por ${PREFIJOS_PALET.join(' o ')})`);
+    return;
   }
 
-  const tiendaTxt = tienda ? nombreTienda(tienda) : '';
-  mostrar(tipo, titulo, detalle, tiendaTxt);
+  const ts = new Date();
+  const f = ts.toLocaleDateString('sv-SE');
+  const h = ts.toLocaleTimeString('es-ES');
+  const esc = escaneadosHoy();
+
+  let r, tipo, titulo, tienda = '';
+  if (!codigos.size) {
+    r = 'SIN_LISTA'; tipo = 'no'; titulo = 'SIN LISTA';
+  } else if (!codigos.has(code)) {
+    r = 'STOCK'; tipo = 'no'; titulo = 'NO ES REPARTO';
+  } else {
+    tienda = codigos.get(code);
+    if (esc.has(code)) { r = 'REPETIDO'; tipo = 'dup'; titulo = 'YA ESCANEADO'; }
+    else { r = 'REPARTO'; tipo = 'ok'; titulo = '¡REPARTO!'; }
+  }
+
+  const nh = log.filter(e => e.c === code && e.f === f).length + 1;
+  const nt = log.filter(e => e.c === code).length + 1;
+  log.push({ f, h, c: code, r, t: tienda, nh, nt });
+  guardarLog();
+
+  let detalle;
+  if (!codigos.size) detalle = 'Carga primero el Excel de hoy';
+  else if (!codigos.has(code)) detalle = `${code} · stock (no está en el listado de hoy) · lecturas totales: ${nt}`;
+  else if (r === 'REPETIDO') {
+    const primera = log.find(e => e.c === code && e.f === f).h;
+    detalle = `leído ${nh} veces hoy · primera ${primera} · pendientes en tienda: ${pendientesTienda(tienda)}`;
+  } else {
+    detalle = `${code} · pendientes en tienda: ${pendientesTienda(tienda)}`;
+  }
+
+  mostrar(tipo, titulo, detalle, tienda ? nombreTienda(tienda) : '');
   sonar(tipo);
-
-  // Log plano: fecha;hora;codigo;resultado;tienda;numero_de_lectura
-  log.push(`${fecha};${hora};${code};${resultado};"${tienda}";${lecturaN}`);
-  guardar();
-  contador();
-
   renderPendientes();
+  contador();
 }
 
-// ---------- Cámara (detecta y procesa sin pulsar nada) ----------
+// ---------- Pendientes agrupados por tienda ----------
+function renderPendientes() {
+  const cont = $('log');
+  cont.textContent = '';
+  if (!codigos.size) { cont.textContent = 'Carga el Excel para ver los pendientes'; return; }
+  const esc = escaneadosHoy();
+  const grupos = new Map();
+  for (const [c, t] of codigos) {
+    if (esc.has(c)) continue;
+    if (!grupos.has(t)) grupos.set(t, []);
+    grupos.get(t).push(c);
+  }
+  if (!grupos.size) { cont.textContent = '✅ Todo escaneado'; return; }
+  const total = [...grupos.values()].reduce((n, a) => n + a.length, 0);
+  const cab = document.createElement('div');
+  cab.className = 'cab';
+  cab.textContent = `Pendientes: ${total} en ${grupos.size} tiendas`;
+  cont.append(cab);
+  [...grupos.entries()]
+    .sort((a, b) => nombreTienda(a[0]).localeCompare(nombreTienda(b[0]), 'es'))
+    .forEach(([t, cods]) => {
+      const g = document.createElement('div');
+      g.className = 'grupo';
+      const tt = document.createElement('div');
+      tt.className = 'tt';
+      tt.textContent = `${nombreTienda(t)} · ${cods.length}`;
+      const cs = document.createElement('div');
+      cs.className = 'cods';
+      cs.textContent = cods.join('  ');
+      g.append(tt, cs);
+      cont.append(g);
+    });
+}
+
+// ---------- Cámara ----------
 let stream = null, detector = null, intervalo = null, ocupado = false;
 
 $('btnCam').addEventListener('click', async () => {
@@ -285,6 +305,7 @@ $('btnCam').addEventListener('click', async () => {
     v.srcObject = stream;
     await v.play();
     $('videoWrap').classList.add('on');
+    document.body.classList.add('cam');
     $('btnCam').textContent = '⏹ Parar';
     intervalo = setInterval(async () => {
       if (ocupado || v.readyState < 2) return;
@@ -306,10 +327,11 @@ function parar() {
   stream?.getTracks().forEach(t => t.stop());
   stream = null;
   $('videoWrap').classList.remove('on');
+  document.body.classList.remove('cam');
   $('btnCam').textContent = '📷 Cámara';
 }
 
-// ---------- Lector USB/Bluetooth: envío automático al llegar la ráfaga de teclas ----------
+// ---------- Lector USB/Bluetooth ----------
 const campo = $('manual');
 let ultimaTecla = 0, rafaga = 0, tmrAuto = null;
 
@@ -334,7 +356,7 @@ $('formManual').addEventListener('submit', e => {
   enviarCampo();
 });
 
-// ---------- Exportar log plano (se guarda en Descargas del móvil) ----------
+// ---------- Exportar log completo (Descargas del móvil) ----------
 function descargarBlob(b, nombre) {
   const url = URL.createObjectURL(b);
   const a = document.createElement('a');
@@ -347,22 +369,12 @@ function descargarBlob(b, nombre) {
 }
 $('btnExp').addEventListener('click', () => {
   if (!log.length) { mostrar('no', 'SIN LECTURAS', 'Todavía no hay nada que exportar'); return; }
-  const cab = 'fecha;hora;codigo;resultado;tienda;numero_lectura';
-  const txt = '﻿' + [cab, ...log].join('\r\n');   // BOM para que Excel lea bien los acentos
-  const nombre = `log_reparto_${hoy()}.csv`;
+  const cab = 'fecha;hora;codigo;resultado;tienda;lectura_hoy;lectura_total';
+  const filas = log.map(e => `${e.f};${e.h};${e.c};${e.r};"${e.t || ''}";${e.nh};${e.nt}`);
+  const txt = '﻿' + [cab, ...filas].join('\r\n');
+  const nombre = `log_palets_${hoy()}.csv`;
   descargarBlob(new Blob([txt], { type: 'text/csv;charset=utf-8' }), nombre);
   mostrar('idle', 'Log exportado a Descargas', `${nombre} · ${log.length} lecturas`);
-});
-
-// ---------- Reinicio de escaneos del día ----------
-$('btnReset').addEventListener('click', () => {
-  if (!confirm('¿Borrar los escaneos y el log de hoy en este móvil? La lista del Excel se mantiene.')) return;
-  escaneados = {};
-  log = [];
-  guardar();
-  contador();
-  renderPendientes();
-  mostrar('idle', 'Escaneos reiniciados', '');
 });
 
 // ---------- Arranque ----------
